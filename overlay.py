@@ -1,5 +1,5 @@
 import sys, json, asyncio, threading, queue, tkinter as tk
-from tkinter import simpledialog
+from tkinter import simpledialog, messagebox
 import ctypes
 import websockets
 
@@ -53,7 +53,10 @@ def tick():
     while not messages.empty():
         m=messages.get()
         if m['type'] in ('error','closed'):
-            print(m.get('message','Room closed'));root.destroy();return
+            messagebox.showerror('MT0ach',m.get('message','Комната закрыта'));root.destroy();return
+        if m['type']=='joined':
+            messagebox.showinfo('MT0ach','Оверлей подключён. Нажмите OK и вернитесь в игру.')
+            continue
         if m['type']!='draw': continue
         d=m['data'];a=d['action'];changed=True
         if a=='start': current=d['stroke']
