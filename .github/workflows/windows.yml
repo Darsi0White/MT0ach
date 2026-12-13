@@ -1,0 +1,21 @@
+name: Windows overlay
+on:
+  push:
+    paths:
+      - overlay.py
+      - .github/workflows/windows.yml
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install websockets pyinstaller
+      - run: pyinstaller --onefile --name MT0ach-Overlay overlay.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MT0ach-Overlay
+          path: dist/MT0ach-Overlay.exe
