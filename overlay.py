@@ -13,8 +13,12 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import webbrowser
 
-from PIL import Image, ImageGrab
+from streaming import FastCapture, Encoder, jpeg, smoke_test
 import websockets
+
+if "--self-test" in sys.argv:
+    smoke_test()
+    raise SystemExit(0)
 
 if sys.platform != "win32":
     raise SystemExit("MT0ach Player requires Windows")
@@ -90,9 +94,9 @@ def windows():
     return result
 
 root=tk.Tk()
-root.title("MT0ach Player 2.0")
-root.geometry("570x365")
-root.minsize(480,340)
+root.title("MT0ach Player 2.1")
+root.geometry("600x430")
+root.minsize(510,410)
 root.configure(bg="#111b25")
 style=ttk.Style(root)
 style.theme_use("clam")
@@ -114,6 +118,14 @@ def refresh():
     if items: window_choice.current(0)
     else: window_choice.set("")
 ttk.Button(frame,text="Обновить список окон",command=refresh).pack(anchor="w",pady=6)
+profiles=[
+    ("Плавно · до 60 FPS / 540p",960,540,60,2200000),
+    ("Чётко · до 30 FPS / 720p",1280,720,30,2600000),
+    ("Максимум · до 60 FPS / 720p",1280,720,60,3800000),
+]
+ttk.Label(frame,text="Качество трансляции").pack(anchor="w",pady=(2,0))
+profile_choice=ttk.Combobox(frame,state="readonly",values=[p[0] for p in profiles])
+profile_choice.current(0);profile_choice.pack(fill="x",pady=4)
 status_var=tk.StringVar(value="Ожидание запуска")
 code_var=tk.StringVar(value="—")
 ttk.Label(frame,text="Код для тренера").pack(anchor="w",pady=(8,0))
@@ -198,50 +210,80 @@ def apply(d):
     elif a=="undo" and strokes:strokes.pop()
     dirty=True
 
-def capture(rect):
-    # A visible game client rectangle, not the entire desktop. Omit layered windows.
-    image=ImageGrab.grab(bbox=rect,include_layered_windows=False,all_screens=True).convert("RGB")
-    image.thumbnail((1280,720),Image.Resampling.BILINEAR)
-    f=io.BytesIO();image.save(f,format="JPEG",quality=65,optimize=False)
-    return f.getvalue()
-
-async def relay(hwnd,stop,inbox):
+async def relay(hwnd,stop,inbox,profile):
+    _,max_w,max_h,target_fps,bitrate=profile
     connected_to_coach=False
+    h264=False
+    need_key=True
     paused=True
+    capturer=FastCapture()
+    encoder=Encoder(target_fps,bitrate)
     try:
         async with websockets.connect(URL,open_timeout=100,ping_interval=20,ping_timeout=20,
-                                      max_size=65536,compression=None) as ws:
-            await ws.send(json.dumps({"type":"player-create"}))
+                                      max_size=65536,compression=None,write_limit=65536) as ws:
+            await ws.send(json.dumps({"type":"player-create","version":3}))
             reply=json.loads(await asyncio.wait_for(ws.recv(),30))
             if reply.get("type")!="created":raise RuntimeError(reply.get("message","Сервер не поддерживает новую программу"))
             inbox.put((stop,reply))
             async def receiver():
-                nonlocal connected_to_coach
+                nonlocal connected_to_coach,h264,need_key
                 async for raw in ws:
                     m=json.loads(raw)
-                    if m.get("type")=="coach-connected":connected_to_coach=True
-                    elif m.get("type")=="coach-disconnected":connected_to_coach=False
+                    typ=m.get("type")
+                    if typ=="coach-connected":
+                        connected_to_coach=True;h264=bool(m.get("h264"));need_key=True
+                    elif typ=="coach-disconnected":
+                        connected_to_coach=False;need_key=True
+                    elif typ=="video-fallback":
+                        h264=False;need_key=True
+                    elif typ=="request-keyframe":
+                        need_key=True
+                    else:pass
                     inbox.put((stop,m))
             async def sender():
-                nonlocal paused
+                nonlocal paused,h264,need_key
+                count=0;stats_time=time.monotonic();quality=50
                 while not stop.is_set():
                     started=time.monotonic()
                     if not u.IsWindow(hwnd):raise RuntimeError("Выбранное окно закрыто.")
                     rect=bounds(hwnd,active=True) if connected_to_coach else None
                     is_paused=not bool(rect)
                     if is_paused!=paused:
-                        paused=is_paused
+                        paused=is_paused;need_key=True
                         await ws.send(json.dumps({"type":"capture-state","paused":paused}))
                         inbox.put((stop,{"type":"local-state","paused":paused}))
-                    if rect:
-                        # Re-check foreground immediately before and after the grab.
+                    fps=target_fps if h264 else min(target_fps,30)
+                    # Skip capture when the socket has a queue. Never accumulate old frames.
+                    if rect and ws.transport.get_write_buffer_size()<96*1024:
                         try:
-                            data=await asyncio.to_thread(capture,rect)
+                            image=capturer.grab(rect,max_w if h264 else min(max_w,960),max_h if h264 else min(max_h,540))
                         except Exception:
                             await asyncio.sleep(.2);continue
-                        if not stop.is_set() and connected_to_coach and bounds(hwnd,active=True)==rect:
-                            if len(data)<=550*1024:await ws.send(data)
-                    await asyncio.sleep(max(.005, (1/12 if rect else .12)-(time.monotonic()-started)))
+                        if h264:
+                            try:
+                                if need_key:encoder.reset();need_key=False
+                                data=encoder.encode(image)
+                            except Exception:
+                                h264=False;need_key=True;data=jpeg(image,quality)
+                        else:
+                            data=jpeg(image,quality)
+                        if data and not stop.is_set() and connected_to_coach and bounds(hwnd,active=True)==rect:
+                            if len(data)<=550*1024:
+                                before=time.monotonic()
+                                await ws.send(data);count+=1
+                                if not h264:
+                                    elapsed=time.monotonic()-before
+                                    if elapsed>.06:quality=max(32,quality-3)
+                                    elif elapsed<.01 and quality<50:quality+=1
+                            else:need_key=True
+                        elif data and h264:
+                            need_key=True
+                    now=time.monotonic()
+                    if now-stats_time>=1:
+                        if connected_to_coach:
+                            await ws.send(json.dumps({"type":"capture-stats","fps":round(count/(now-stats_time)),"codec":"H.264" if h264 else "JPEG","target":fps}))
+                        count=0;stats_time=now
+                    await asyncio.sleep(max(.001,(1/fps if rect else .12)-(time.monotonic()-started)))
             tasks=[asyncio.create_task(receiver()),asyncio.create_task(sender())]
             done,pending=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
             for task in pending:task.cancel()
@@ -250,6 +292,7 @@ async def relay(hwnd,stop,inbox):
             if not stop.is_set():raise RuntimeError("Связь с сервером потеряна.")
     except Exception as e:
         if not stop.is_set():inbox.put((stop,{"type":"error","message":str(e)}))
+    finally:capturer.close()
 
 def hide_overlay():
     global shown,last_bounds
@@ -263,7 +306,7 @@ def stop_capture():
     reset_drawing();hide_overlay()
     code_var.set("—")
     status_var.set("Трансляция остановлена")
-    start_button.configure(state="normal");stop_button.configure(state="disabled")
+    start_button.configure(state="normal");stop_button.configure(state="disabled");profile_choice.configure(state="readonly")
 
 def start_capture():
     global active_event,target,coach
@@ -276,8 +319,9 @@ def start_capture():
     active_event=threading.Event()
     coach=False;reset_drawing()
     status_var.set("Соединение с сервером…")
-    start_button.configure(state="disabled");stop_button.configure(state="normal")
-    threading.Thread(target=lambda h=target,s=active_event:asyncio.run(relay(h,s,messages)),daemon=True).start()
+    start_button.configure(state="disabled");stop_button.configure(state="normal");profile_choice.configure(state="disabled")
+    profile=profiles[max(0,profile_choice.current())]
+    threading.Thread(target=lambda h=target,s=active_event,p=profile:asyncio.run(relay(h,s,messages,p)),daemon=True).start()
 
 start_button=ttk.Button(actions,text="Запустить трансляцию",command=start_capture)
 start_button.pack(side="left")

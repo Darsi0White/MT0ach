@@ -1,42 +1,92 @@
 const $=id=>document.getElementById(id);
-const canvas=$('canvas'),ctx=canvas.getContext('2d'),img=$('frame'),stage=$('stage');
+const canvas=$('canvas'),ctx=canvas.getContext('2d'),img=$('frame'),videoCtx=img.getContext('2d',{alpha:false}),stage=$('stage');
 let ws=null,connected=false,paused=true,lastFrame=0,frames=0,strokes=[],current=null,pointer=null,dirty=true;
-let pending=null,decoding=false,objectURL=null;
-function status(s){$('status').textContent=s;}
+let pending=null,decoding=false,decoder=null,lastSeq=null,firstH264=0,lastH264=0,h264Failed=false,generation=0;
+let codec='—',inputFps=0,targetFps=0,received=0;
+const config={codec:'avc1.42C020',optimizeForLatency:true};
+function status(s){if($('status').textContent!==s)$('status').textContent=s;}
 function transmit(data){if(connected&&ws?.readyState===1)ws.send(JSON.stringify({type:'draw',data}));}
+function control(type){if(connected&&ws?.readyState===1)ws.send(JSON.stringify({type}));}
 function clearAll(notify=true){strokes=[];current=null;pointer=null;dirty=true;if(notify)transmit({action:'clear'});}
-function reset(message){connected=false;paused=true;clearAll(false);pending=null;lastFrame=0;img.hidden=true;$('placeholder').hidden=false;$('studio').hidden=true;$('home').hidden=false;$('join').disabled=false;$('loginStatus').textContent=message;}
+function resetDecoder(){if(decoder){try{decoder.close()}catch{}decoder=null;}lastSeq=null;}
+function reset(message){generation++;resetDecoder();connected=false;paused=true;clearAll(false);pending=null;lastFrame=0;firstH264=lastH264=0;h264Failed=false;img.hidden=true;$('placeholder').hidden=false;$('studio').hidden=true;$('home').hidden=false;$('join').disabled=false;$('loginStatus').textContent=message;}
 function showPause(flag){
   paused=flag;$('placeholder').hidden=!flag&&lastFrame>0;img.hidden=flag||!lastFrame;
-  if(flag){pending=null;lastFrame=0;clearAll(false);status('Трансляция на паузе — игрок не в выбранном окне.');}
-  else status('Игрок подключён · ожидание кадров');
+  if(flag){generation++;resetDecoder();pending=null;lastFrame=0;firstH264=lastH264=0;clearAll(false);status('Трансляция на паузе — игрок не в выбранном окне.');}
+  else {lastFrame=0;status('Игрок подключён · ожидание кадров');}
 }
-function decode(){
+function present(source,w,h){
+  if(!connected||paused)return;
+  if(img.width!==w||img.height!==h){
+    img.width=w;img.height=h;const ratio=w/h;
+    stage.style.aspectRatio=String(ratio);stage.style.setProperty('--ratio',ratio);dirty=true;
+  }
+  videoCtx.drawImage(source,0,0,w,h);
+  if(img.hidden){img.hidden=false;$('placeholder').hidden=true;}
+  lastFrame=Date.now();frames++;status('Игра в прямом эфире');
+}
+async function decodeJPEG(){
   if(decoding||!pending||!connected||paused)return;
-  decoding=true;const data=pending;pending=null;const url=URL.createObjectURL(data);const tmp=new Image();
-  tmp.onload=()=>{
-    if(connected&&!paused){
-      if(objectURL)URL.revokeObjectURL(objectURL);objectURL=url;
-      const ratio=tmp.naturalWidth/tmp.naturalHeight;stage.style.aspectRatio=String(ratio);stage.style.setProperty('--ratio',ratio);
-      img.src=url;img.hidden=false;$('placeholder').hidden=true;lastFrame=Date.now();frames++;dirty=true;status('Игра в прямом эфире');
-    }else URL.revokeObjectURL(url);
-    decoding=false;decode();
-  };
-  tmp.onerror=()=>{URL.revokeObjectURL(url);decoding=false;decode();};
-  tmp.src=url;
+  decoding=true;const data=pending;pending=null;const gen=generation;
+  try{
+    const blob=new Blob([data],{type:'image/jpeg'});
+    if(typeof createImageBitmap==='function'){
+      const bitmap=await createImageBitmap(blob);
+      try{if(gen===generation)present(bitmap,bitmap.width,bitmap.height);}finally{bitmap.close();}
+    }else{
+      const url=URL.createObjectURL(blob);
+      try{const im=new Image();im.src=url;await im.decode();if(gen===generation)present(im,im.naturalWidth,im.naturalHeight);}finally{URL.revokeObjectURL(url);}
+    }
+  }catch{}finally{decoding=false;decodeJPEG();}
 }
-$('joinForm').onsubmit=e=>{
+function fallback(){
+  if(h264Failed)return;h264Failed=true;resetDecoder();control('video-fallback');status('Переход на совместимый видеорежим…');
+}
+let lastRequest=0;
+function requestKey(){if(Date.now()-lastRequest>600){lastRequest=Date.now();control('request-keyframe');}}
+function decodeH264(bytes){
+  if(h264Failed)return;
+  const now=Date.now();if(!firstH264)firstH264=now;lastH264=now;
+  const key=bytes[1]===1,seq=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(2);
+  if(decoder&&lastSeq!==null&&seq!==((lastSeq+1)>>>0)){resetDecoder();requestKey();}
+  if(decoder&&decoder.decodeQueueSize>5){resetDecoder();requestKey();}
+  if(!decoder){
+    if(!key){requestKey();return;}
+    try{
+      const gen=generation;
+      const d=new VideoDecoder({output:frame=>{try{if(gen===generation&&decoder===d)present(frame,frame.displayWidth,frame.displayHeight);}finally{frame.close();}},error:()=>{if(decoder===d)fallback();}});
+      decoder=d;d.configure(config);
+    }catch{fallback();return;}
+  }
+  try{
+    decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Math.round(performance.now()*1000),data:bytes.subarray(6)}));
+    lastSeq=seq;
+  }catch{resetDecoder();requestKey();}
+}
+async function canH264(){
+  if(typeof VideoDecoder==='undefined'||typeof EncodedVideoChunk==='undefined')return false;
+  try{return (await VideoDecoder.isConfigSupported(config)).supported;}catch{return false;}
+}
+$('joinForm').onsubmit=async e=>{
   e.preventDefault();const code=$('code').value.replace(/[\s-]/g,'').toUpperCase();
   if(!/^[A-F0-9]{12}$/.test(code)){$('loginStatus').textContent='Введите 12 символов кода из программы игрока.';return;}
   if(ws)ws.close();$('join').disabled=true;$('loginStatus').textContent='Подключение к серверу…';
-  const socket=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host);ws=socket;socket.binaryType='blob';
-  socket.onopen=()=>socket.send(JSON.stringify({type:'coach-join',code}));
+  const h264=await canH264();
+  const socket=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host);ws=socket;socket.binaryType='arraybuffer';
+  socket.onopen=()=>socket.send(JSON.stringify({type:'coach-join',code,h264}));
   socket.onmessage=e=>{
     if(ws!==socket)return;
-    if(e.data instanceof Blob){if(connected&&!paused){pending=e.data;decode();}return;}
+    if(e.data instanceof ArrayBuffer){
+      if(connected&&!paused){
+        received++;const bytes=new Uint8Array(e.data);
+        if(bytes[0]===72&&bytes.length>6){decodeH264(bytes);}
+        else if(bytes[0]===255&&bytes[1]===216){if(decoder)resetDecoder();firstH264=lastH264=0;pending=e.data;decodeJPEG();}
+      }return;
+    }
     let m;try{m=JSON.parse(e.data)}catch{return;}
-    if(m.type==='joined'){connected=true;$('home').hidden=true;$('studio').hidden=false;showPause(m.paused);return;}
+    if(m.type==='joined'){connected=true;h264Failed=false;inputFps=targetFps=received=frames=0;codec='—';$('home').hidden=true;$('studio').hidden=false;showPause(m.paused);return;}
     if(m.type==='capture-state'){showPause(m.paused);return;}
+    if(m.type==='capture-stats'){inputFps=m.fps;targetFps=m.target;codec=m.codec;return;}
     if(m.type==='error'){reset(m.message);socket.close();return;}
     if(m.type==='closed'){reset('Игрок завершил трансляцию.');socket.close();}
   };
@@ -65,6 +115,7 @@ $('clear').onclick=()=>clearAll();
 $('undo').onclick=()=>{if(current)finish();strokes.pop();dirty=true;transmit({action:'undo'});};
 $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else stage.requestFullscreen?.().catch(()=>{});};
 function paint(){
+  if(!dirty)return;
   const r=canvas.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2),w=Math.max(1,Math.round(r.width*d)),h=Math.max(1,Math.round(r.height*d));
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;dirty=true;}
   if(!dirty)return;dirty=false;ctx.clearRect(0,0,w,h);
@@ -79,4 +130,10 @@ function paint(){
 }
 function loop(){paint();requestAnimationFrame(loop);}loop();
 new ResizeObserver(()=>dirty=true).observe(canvas);
-setInterval(()=>{if(connected){$('stats').textContent=frames+' кадров/с · ЛКМ рисовать, ПКМ очистить';if(!paused&&(!lastFrame||Date.now()-lastFrame>4000))status('Ожидание кадров — проверьте окно игры и соединение игрока.');frames=0;}},1000);
+setInterval(()=>{
+  if(!connected)return;
+  $('stats').textContent=paused?'На паузе':frames+' FPS в браузере · '+received+' кадр/с по сети · '+(targetFps?inputFps+'/'+targetFps+' FPS захват · ':'')+codec;
+  if(!paused&&firstH264&&Date.now()-firstH264>3500&&Date.now()-lastH264<1500&&(!lastFrame||Date.now()-lastFrame>3500))fallback();
+  if(!paused&&(!lastFrame||Date.now()-lastFrame>4000))status('Ожидание кадров — проверьте окно игры и соединение игрока.');
+  frames=received=0;
+},1000);
