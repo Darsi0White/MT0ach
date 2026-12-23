@@ -1,10 +1,12 @@
-name: Windows overlay
+name: Windows Player v2
 on:
   push:
     paths:
       - overlay.py
       - .github/workflows/windows.yml
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -13,9 +15,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install websockets pyinstaller
-      - run: pyinstaller --onefile --noconsole --name MT0ach-Overlay overlay.py
+      - run: python -m pip install "websockets>=14,<16" "Pillow>=11,<13" "pyinstaller>=6,<7"
+      - run: python -m py_compile overlay.py
+      - run: python -m PyInstaller --onefile --noconsole --name MT0ach-Player overlay.py
       - uses: actions/upload-artifact@v4
         with:
-          name: MT0ach-Overlay
-          path: dist/MT0ach-Overlay.exe
+          name: MT0ach-Player-v2
+          path: dist/MT0ach-Player.exe
+      - name: Publish player download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view mt0ach-player-v2
+          if ($LASTEXITCODE -ne 0) {
+            gh release create mt0ach-player-v2 --target "${{ github.sha }}" --title "MT0ach Player 2.0" --notes "Windows player for game capture and live coach overlay."
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload mt0ach-player-v2 dist/MT0ach-Player.exe --clobber
+          exit $LASTEXITCODE

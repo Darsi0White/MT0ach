@@ -1,73 +1,327 @@
-import sys, json, asyncio, threading, queue, tkinter as tk
-from tkinter import simpledialog, messagebox
+"""MT0ach Player v2: explicit game capture and click-through drawing overlay."""
+import asyncio
 import ctypes
+from ctypes import wintypes
+import io
+import json
+import queue
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+import webbrowser
+
+from PIL import Image, ImageGrab
 import websockets
 
-if sys.platform != 'win32':
-    raise SystemExit('Windows required')
-ctypes.windll.user32.SetProcessDPIAware()
+if sys.platform != "win32":
+    raise SystemExit("MT0ach Player requires Windows")
+
+URL = "wss://mt0ach.onrender.com"
+SITE = "https://mt0ach.onrender.com"
+u = ctypes.windll.user32
+try:
+    u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    u.SetProcessDPIAware()
+
+# Declare pointer-sized arguments to preserve 64-bit window handles.
+for name, args, rest in [
+    ("GetForegroundWindow", [], wintypes.HWND),
+    ("GetParent", [wintypes.HWND], wintypes.HWND),
+    ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+    ("IsWindow", [wintypes.HWND], wintypes.BOOL),
+    ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+    ("IsIconic", [wintypes.HWND], wintypes.BOOL),
+    ("GetClientRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+    ("ClientToScreen", [wintypes.HWND, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+    ("GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int),
+    ("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+    ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], ctypes.c_long),
+    ("SetWindowLongW", [wintypes.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long),
+    ("SetWindowPos", [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.BOOL),
+    ("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+    ("SetWindowDisplayAffinity", [wintypes.HWND, wintypes.DWORD], wintypes.BOOL),
+]:
+    f = getattr(u, name)
+    f.argtypes, f.restype = args, rest
+
+ENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+u.EnumWindows.argtypes = [ENUMPROC, wintypes.LPARAM]
+u.EnumWindows.restype = wintypes.BOOL
+
+def title(hwnd):
+    n = u.GetWindowTextLengthW(hwnd)
+    if not n:
+        return ""
+    b = ctypes.create_unicode_buffer(n+1)
+    u.GetWindowTextW(hwnd,b,n+1)
+    return b.value.strip()
+
+def bounds(hwnd, active=False):
+    if not hwnd or not u.IsWindow(hwnd) or u.IsIconic(hwnd) or not u.IsWindowVisible(hwnd):
+        return None
+    if active and u.GetForegroundWindow() != hwnd:
+        return None
+    r = wintypes.RECT()
+    a, b = wintypes.POINT(), wintypes.POINT()
+    if not u.GetClientRect(hwnd,ctypes.byref(r)):
+        return None
+    a.x,a.y=r.left,r.top
+    b.x,b.y=r.right,r.bottom
+    if not u.ClientToScreen(hwnd,ctypes.byref(a)) or not u.ClientToScreen(hwnd,ctypes.byref(b)):
+        return None
+    if b.x-a.x<100 or b.y-a.y<100:
+        return None
+    return (a.x,a.y,b.x,b.y)
+
+def windows():
+    result=[]
+    @ENUMPROC
+    def callback(hwnd,_):
+        t=title(hwnd)
+        if t and "MT0ach" not in t and bounds(hwnd):
+            result.append((hwnd,t))
+        return True
+    u.EnumWindows(callback,0)
+    result.sort(key=lambda i:(not bool(re.search(r"мир танков|world of tanks|worldoftanks|tanki",i[1],re.I)),i[1].lower()))
+    return result
+
 root=tk.Tk()
-root.withdraw()
-code=simpledialog.askstring('MT0ach','Код комнаты или ссылка:',parent=root)
-if not code: raise SystemExit()
-code=code.strip().split('room=')[-1]
-root.deiconify()
-root.overrideredirect(True)
-root.attributes('-topmost',True)
-root.attributes('-transparentcolor','#010203')
-root.configure(bg='#010203')
-root.geometry(f'{root.winfo_screenwidth()}x{root.winfo_screenheight()}+0+0')
-canvas=tk.Canvas(root,bg='#010203',highlightthickness=0)
-canvas.pack(fill='both',expand=True)
-root.update()
-u=ctypes.windll.user32
-hwnd=u.GetParent(root.winfo_id()) or root.winfo_id()
-u.SetWindowLongW(hwnd,-20,u.GetWindowLongW(hwnd,-20)|0x20|0x80000|0x08000000)
+root.title("MT0ach Player 2.0")
+root.geometry("570x365")
+root.minsize(480,340)
+root.configure(bg="#111b25")
+style=ttk.Style(root)
+style.theme_use("clam")
+style.configure("TFrame",background="#111b25")
+style.configure("TLabel",background="#111b25",foreground="#e9f1f5",font=("Segoe UI",10))
+style.configure("Title.TLabel",font=("Segoe UI",19,"bold"),foreground="#dafa62")
+style.configure("TButton",font=("Segoe UI",10),padding=7)
+frame=ttk.Frame(root,padding=18)
+frame.pack(fill="both",expand=True)
+ttk.Label(frame,text="MT0ACH PLAYER",style="Title.TLabel").pack(anchor="w")
+ttk.Label(frame,text="Выберите окно игры. Трансляция включится только после запуска.").pack(anchor="w",pady=(10,6))
+window_choice=ttk.Combobox(frame,state="readonly",width=58)
+window_choice.pack(fill="x")
+items=[]
+def refresh():
+    global items
+    items=windows()
+    window_choice["values"]=[t for _,t in items]
+    if items: window_choice.current(0)
+    else: window_choice.set("")
+ttk.Button(frame,text="Обновить список окон",command=refresh).pack(anchor="w",pady=6)
+status_var=tk.StringVar(value="Ожидание запуска")
+code_var=tk.StringVar(value="—")
+ttk.Label(frame,text="Код для тренера").pack(anchor="w",pady=(8,0))
+code_entry=ttk.Entry(frame,textvariable=code_var,state="readonly",font=("Consolas",20,"bold"))
+code_entry.pack(fill="x",pady=4)
+def copy_code():
+    code=code_var.get()
+    if re.fullmatch(r"[A-F0-9]{12}",code):
+        root.clipboard_clear();root.clipboard_append(code);status_var.set("Код скопирован")
+buttons=ttk.Frame(frame);buttons.pack(fill="x",pady=4)
+ttk.Button(buttons,text="Копировать код",command=copy_code).pack(side="left")
+ttk.Button(buttons,text="Сайт тренера",command=lambda:webbrowser.open(SITE)).pack(side="left",padx=5)
+ttk.Label(frame,textvariable=status_var,wraplength=525).pack(anchor="w",pady=5)
+actions=ttk.Frame(frame);actions.pack(fill="x")
+ttk.Label(frame,text="Ctrl + Alt + F12 — завершить трансляцию. Игра: окно без рамок.",wraplength=500).pack(anchor="w",pady=(10,0))
+
+overlay=tk.Toplevel(root)
+overlay.withdraw()
+overlay.overrideredirect(True)
+overlay.attributes("-topmost",True)
+overlay.attributes("-transparentcolor","#010203")
+overlay.configure(bg="#010203")
+board=tk.Canvas(overlay,bg="#010203",highlightthickness=0,bd=0)
+board.pack(fill="both",expand=True)
+overlay.geometry("1x1+0+0")
+overlay.deiconify()
+overlay.update_idletasks()
+ohwnd=u.GetAncestor(overlay.winfo_id(),2) or u.GetParent(overlay.winfo_id()) or overlay.winfo_id()
+def overlay_styles():
+    u.SetWindowLongW(ohwnd,-20,u.GetWindowLongW(ohwnd,-20)|0x20|0x80000|0x08000000|0x80)
+    # Supported by newer Windows; capture also omits layered windows.
+    u.SetWindowDisplayAffinity(ohwnd,0x11)
+overlay_styles()
+u.ShowWindow(ohwnd,0)
+
+target=None
+active_event=None
 messages=queue.Queue()
-strokes=[]
-current=None
-async def connect():
-    try:
-        async with websockets.connect('wss://mt0ach.onrender.com') as ws:
-            await ws.send(json.dumps({'type':'overlay','code':code}))
-            async for raw in ws: messages.put(json.loads(raw))
-    except Exception as e: messages.put({'type':'error','message':str(e)})
-def worker(): asyncio.run(connect())
-threading.Thread(target=worker,daemon=True).start()
+strokes=[];current=None
+last_bounds=None
+shown=False
+coach=False
+dirty=False
+
+def reset_drawing():
+    global current,dirty
+    strokes.clear();current=None;dirty=True
+
 def render():
-    canvas.delete('all')
-    w,h=canvas.winfo_width(),canvas.winfo_height()
+    global dirty
+    dirty=False
+    board.delete("all")
+    w,h=board.winfo_width(),board.winfo_height()
+    if w<2 or h<2:return
     for s in strokes+([current] if current else []):
-        pts=[(p['x']*w,p['y']*h) for p in s['points']]
-        if len(pts)<2: continue
+        pts=[(p["x"]*w,p["y"]*h) for p in s["points"]]
+        if not pts:continue
         a,b=pts[0],pts[-1]
-        opts={'fill':s['color'],'width':max(1,s['width']*w/900)}
-        if s['tool'] in ('circle','rect'):
-            fn=canvas.create_oval if s['tool']=='circle' else canvas.create_rectangle
-            fn(min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]),outline=opts['fill'],width=opts['width'])
+        width=max(1,s["width"]*w/900);color=s["color"]
+        if len(pts)==1:
+            board.create_oval(a[0]-width/2,a[1]-width/2,a[0]+width/2,a[1]+width/2,fill=color,outline=color)
+        elif s["tool"] in ("circle","rect"):
+            f=board.create_oval if s["tool"]=="circle" else board.create_rectangle
+            f(min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]),outline=color,width=width)
         else:
-            canvas.create_line(*[v for p in pts for v in p],arrow='last' if s['tool']=='arrow' else 'none',**opts)
+            board.create_line(*[v for point in pts for v in point],fill=color,width=width,
+                              capstyle="round",joinstyle="round",arrow="last" if s["tool"]=="arrow" else "none",
+                              arrowshape=(width*3,width*5,width*2))
+
+def apply(d):
+    global current,dirty
+    a=d.get("action")
+    if a=="start":
+        if len(strokes)>=150:strokes.clear()
+        current=d["stroke"]
+    elif a=="move" and current:
+        if current["tool"]=="pen":
+            if len(current["points"])<2500:current["points"].append(d["point"])
+        else:current["points"]=[current["points"][0],d["point"]]
+    elif a=="end" and current:strokes.append(current);current=None
+    elif a=="clear":reset_drawing()
+    elif a=="undo" and strokes:strokes.pop()
+    dirty=True
+
+def capture(rect):
+    # A visible game client rectangle, not the entire desktop. Omit layered windows.
+    image=ImageGrab.grab(bbox=rect,include_layered_windows=False,all_screens=True).convert("RGB")
+    image.thumbnail((1280,720),Image.Resampling.BILINEAR)
+    f=io.BytesIO();image.save(f,format="JPEG",quality=65,optimize=False)
+    return f.getvalue()
+
+async def relay(hwnd,stop,inbox):
+    connected_to_coach=False
+    paused=True
+    try:
+        async with websockets.connect(URL,open_timeout=100,ping_interval=20,ping_timeout=20,
+                                      max_size=65536,compression=None) as ws:
+            await ws.send(json.dumps({"type":"player-create"}))
+            reply=json.loads(await asyncio.wait_for(ws.recv(),30))
+            if reply.get("type")!="created":raise RuntimeError(reply.get("message","Сервер не поддерживает новую программу"))
+            inbox.put((stop,reply))
+            async def receiver():
+                nonlocal connected_to_coach
+                async for raw in ws:
+                    m=json.loads(raw)
+                    if m.get("type")=="coach-connected":connected_to_coach=True
+                    elif m.get("type")=="coach-disconnected":connected_to_coach=False
+                    inbox.put((stop,m))
+            async def sender():
+                nonlocal paused
+                while not stop.is_set():
+                    started=time.monotonic()
+                    if not u.IsWindow(hwnd):raise RuntimeError("Выбранное окно закрыто.")
+                    rect=bounds(hwnd,active=True) if connected_to_coach else None
+                    is_paused=not bool(rect)
+                    if is_paused!=paused:
+                        paused=is_paused
+                        await ws.send(json.dumps({"type":"capture-state","paused":paused}))
+                        inbox.put((stop,{"type":"local-state","paused":paused}))
+                    if rect:
+                        # Re-check foreground immediately before and after the grab.
+                        try:
+                            data=await asyncio.to_thread(capture,rect)
+                        except Exception:
+                            await asyncio.sleep(.2);continue
+                        if not stop.is_set() and connected_to_coach and bounds(hwnd,active=True)==rect:
+                            if len(data)<=550*1024:await ws.send(data)
+                    await asyncio.sleep(max(.005, (1/12 if rect else .12)-(time.monotonic()-started)))
+            tasks=[asyncio.create_task(receiver()),asyncio.create_task(sender())]
+            done,pending=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:task.cancel()
+            await asyncio.gather(*pending,return_exceptions=True)
+            for task in done:task.result()
+            if not stop.is_set():raise RuntimeError("Связь с сервером потеряна.")
+    except Exception as e:
+        if not stop.is_set():inbox.put((stop,{"type":"error","message":str(e)}))
+
+def hide_overlay():
+    global shown,last_bounds
+    if shown:u.ShowWindow(ohwnd,0)
+    shown=False;last_bounds=None
+
+def stop_capture():
+    global active_event,target,coach
+    if active_event:active_event.set()
+    active_event=None;target=None;coach=False
+    reset_drawing();hide_overlay()
+    code_var.set("—")
+    status_var.set("Трансляция остановлена")
+    start_button.configure(state="normal");stop_button.configure(state="disabled")
+
+def start_capture():
+    global active_event,target,coach
+    n=window_choice.current()
+    if n<0 or n>=len(items):
+        messagebox.showwarning("MT0ach","Сначала откройте танки и выберите окно игры.");return
+    target=items[n][0]
+    if not bounds(target):
+        messagebox.showwarning("MT0ach","Окно больше недоступно. Обновите список.");return
+    active_event=threading.Event()
+    coach=False;reset_drawing()
+    status_var.set("Соединение с сервером…")
+    start_button.configure(state="disabled");stop_button.configure(state="normal")
+    threading.Thread(target=lambda h=target,s=active_event:asyncio.run(relay(h,s,messages)),daemon=True).start()
+
+start_button=ttk.Button(actions,text="Запустить трансляцию",command=start_capture)
+start_button.pack(side="left")
+stop_button=ttk.Button(actions,text="Остановить",command=stop_capture,state="disabled")
+stop_button.pack(side="left",padx=6)
+def exit_app():
+    stop_capture();root.destroy()
+root.protocol("WM_DELETE_WINDOW",exit_app)
+
 def tick():
-    global current
-    changed=False
+    global coach,shown,last_bounds,dirty
     while not messages.empty():
-        m=messages.get()
-        if m['type'] in ('error','closed'):
-            messagebox.showerror('MT0ach',m.get('message','Комната закрыта'));root.destroy();return
-        if m['type']=='joined':
-            messagebox.showinfo('MT0ach','Оверлей подключён. Нажмите OK и вернитесь в игру.')
-            continue
-        if m['type']!='draw': continue
-        d=m['data'];a=d['action'];changed=True
-        if a=='start': current=d['stroke']
-        elif a=='move' and current:
-            if current['tool']=='pen': current['points'].append(d['point'])
-            else: current['points']=[current['points'][0],d['point']]
-        elif a=='end' and current: strokes.append(current);current=None
-        elif a=='clear': strokes.clear();current=None
-        elif a=='undo' and strokes: strokes.pop()
-    if changed: render()
-    if u.GetAsyncKeyState(0x11)&0x8000 and u.GetAsyncKeyState(0x12)&0x8000 and u.GetAsyncKeyState(0x7B)&0x8000: root.destroy();return
+        token,m=messages.get_nowait()
+        if token is not active_event:continue
+        typ=m.get("type")
+        if typ=="created":
+            code_var.set(m["code"]);status_var.set("Передайте код тренеру. Ожидание подключения.")
+        elif typ=="coach-connected":
+            coach=True;status_var.set("Тренер подключён. Переключитесь в игру.")
+            reset_drawing()
+        elif typ=="coach-disconnected":
+            coach=False;reset_drawing();status_var.set("Тренер отключился. Можно подключиться снова.")
+        elif typ=="local-state":
+            if m["paused"]:status_var.set("Пауза: переключитесь в игру.");reset_drawing()
+            else:status_var.set("Трансляция и оверлей активны")
+        elif typ=="draw":apply(m["data"])
+        elif typ=="error":
+            msg=m.get("message","Ошибка соединения")
+            stop_capture();status_var.set(msg)
+    r=bounds(target,active=True) if active_event and coach else None
+    if r:
+        if not shown or r!=last_bounds:
+            a,b,c,d=r
+            if not shown:
+                overlay_styles()
+                u.ShowWindow(ohwnd,4)
+            u.SetWindowPos(ohwnd,wintypes.HWND(-1),a,b,c-a,d-b,0x0010|0x0040)
+            shown=True;last_bounds=r;dirty=True
+    else:
+        if shown:reset_drawing()
+        hide_overlay()
+    if dirty and shown:render()
+    if active_event and all(u.GetAsyncKeyState(k)&0x8000 for k in (0x11,0x12,0x7B)):
+        stop_capture()
     root.after(16,tick)
-tick()
-root.mainloop()
+board.bind("<Configure>",lambda _:render())
+refresh();tick();root.mainloop()
