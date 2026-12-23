@@ -1,4 +1,4 @@
-name: Windows Player v2.2
+name: Windows Player v2.2 portable
 on:
   push:
     paths:
@@ -19,25 +19,43 @@ jobs:
       - run: python -m pip install "websockets>=14,<16" "Pillow>=11,<13" "pyinstaller>=6,<7" "av>=14,<16" "numpy>=1.26,<3"
       - run: python -m py_compile overlay.py streaming.py
       - run: python streaming.py
-      - run: python -m PyInstaller --onefile --noconsole --collect-all av --name MT0ach-Player overlay.py
-      - name: Test packaged encoder
+      - run: python -m PyInstaller --onedir --noconsole --noupx --collect-all av --name MT0ach-Player overlay.py
+      - name: Package portable player
         shell: pwsh
         run: |
-          $test = Start-Process -FilePath "dist/MT0ach-Player.exe" -ArgumentList "--self-test" -Wait -PassThru
+          Copy-Item PORTABLE.txt dist/MT0ach-Player/README.txt
+          python -m zipfile -c dist/MT0ach-Player-2.2-portable.zip dist/MT0ach-Player
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m zipfile -t dist/MT0ach-Player-2.2-portable.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m zipfile -e dist/MT0ach-Player-2.2-portable.zip dist/portable-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash dist/MT0ach-Player-2.2-portable.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  MT0ach-Player-2.2-portable.zip" | Set-Content dist/MT0ach-Player-2.2-portable.sha256.txt -Encoding ascii
+      - name: Test extracted portable TLS and encoder
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $folder = (Resolve-Path "dist/portable-test/MT0ach-Player").Path
+          $test = Start-Process -FilePath "$folder/MT0ach-Player.exe" -WorkingDirectory $folder -ArgumentList "--self-test" -Wait -PassThru
           if ($test.ExitCode -ne 0) { exit $test.ExitCode }
       - uses: actions/upload-artifact@v4
         with:
-          name: MT0ach-Player-v2.2
-          path: dist/MT0ach-Player.exe
-      - name: Publish player download
+          name: MT0ach-Player-v2.2-portable
+          path: |
+            dist/MT0ach-Player-2.2-portable.zip
+            dist/MT0ach-Player-2.2-portable.sha256.txt
+      - name: Publish portable download
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view mt0ach-player-v2.2
           if ($LASTEXITCODE -ne 0) {
-            gh release create mt0ach-player-v2.2 --target "${{ github.sha }}" --title "MT0ach Player 2.2" --notes "Higher-quality 60 FPS video, configurable 4–16 Mbps bitrate cap and automatic JPEG fallback."
+            gh release create mt0ach-player-v2.2 --target "${{ github.sha }}" --title "MT0ach Player 2.2" --notes "Higher-quality 60 FPS video, configurable 4–16 Mbps bitrate cap."
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          gh release upload mt0ach-player-v2.2 dist/MT0ach-Player.exe --clobber
+          gh release upload mt0ach-player-v2.2 dist/MT0ach-Player-2.2-portable.zip dist/MT0ach-Player-2.2-portable.sha256.txt --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit mt0ach-player-v2.2 --notes "Recommended: MT0ach-Player-2.2-portable.zip. Extract the entire folder, then run MT0ach-Player.exe. The portable ZIP avoids the one-file executable runtime extraction step. Same 60 FPS modes and 4–16 Mbps bitrate controls."
           exit $LASTEXITCODE

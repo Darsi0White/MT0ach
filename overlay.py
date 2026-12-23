@@ -17,6 +17,9 @@ from streaming import FastCapture, Encoder, jpeg, smoke_test
 import websockets
 
 if "--self-test" in sys.argv:
+    import ssl, hashlib
+    assert ssl.create_default_context() is not None
+    assert len(hashlib.sha256(b"MT0ach").digest()) == 32
     smoke_test()
     raise SystemExit(0)
 
