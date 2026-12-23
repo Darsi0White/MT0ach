@@ -2,7 +2,7 @@ const $=id=>document.getElementById(id);
 const canvas=$('canvas'),ctx=canvas.getContext('2d'),img=$('frame'),videoCtx=img.getContext('2d',{alpha:false}),stage=$('stage');
 let ws=null,connected=false,paused=true,lastFrame=0,frames=0,strokes=[],current=null,pointer=null,dirty=true;
 let pending=null,decoding=false,decoder=null,lastSeq=null,firstH264=0,lastH264=0,h264Failed=false,generation=0;
-let codec='—',inputFps=0,targetFps=0,received=0;
+let codec='—',inputFps=0,targetFps=0,received=0,receivedBytes=0,sourceMbps=0,bitrateLimit=0;
 const config={codec:'avc1.42C020',optimizeForLatency:true};
 function status(s){if($('status').textContent!==s)$('status').textContent=s;}
 function transmit(data){if(connected&&ws?.readyState===1)ws.send(JSON.stringify({type:'draw',data}));}
@@ -78,15 +78,15 @@ $('joinForm').onsubmit=async e=>{
     if(ws!==socket)return;
     if(e.data instanceof ArrayBuffer){
       if(connected&&!paused){
-        received++;const bytes=new Uint8Array(e.data);
+        received++;receivedBytes+=e.data.byteLength;const bytes=new Uint8Array(e.data);
         if(bytes[0]===72&&bytes.length>6){decodeH264(bytes);}
         else if(bytes[0]===255&&bytes[1]===216){if(decoder)resetDecoder();firstH264=lastH264=0;pending=e.data;decodeJPEG();}
       }return;
     }
     let m;try{m=JSON.parse(e.data)}catch{return;}
-    if(m.type==='joined'){connected=true;h264Failed=false;inputFps=targetFps=received=frames=0;codec='—';$('home').hidden=true;$('studio').hidden=false;showPause(m.paused);return;}
+    if(m.type==='joined'){connected=true;h264Failed=false;inputFps=targetFps=received=receivedBytes=sourceMbps=bitrateLimit=frames=0;codec='—';$('home').hidden=true;$('studio').hidden=false;showPause(m.paused);return;}
     if(m.type==='capture-state'){showPause(m.paused);return;}
-    if(m.type==='capture-stats'){inputFps=m.fps;targetFps=m.target;codec=m.codec;return;}
+    if(m.type==='capture-stats'){inputFps=m.fps;targetFps=m.target;codec=m.codec;sourceMbps=m.mbps||0;bitrateLimit=m.limit||0;return;}
     if(m.type==='error'){reset(m.message);socket.close();return;}
     if(m.type==='closed'){reset('Игрок завершил трансляцию.');socket.close();}
   };
@@ -132,8 +132,8 @@ function loop(){paint();requestAnimationFrame(loop);}loop();
 new ResizeObserver(()=>dirty=true).observe(canvas);
 setInterval(()=>{
   if(!connected)return;
-  $('stats').textContent=paused?'На паузе':frames+' FPS в браузере · '+received+' кадр/с по сети · '+(targetFps?inputFps+'/'+targetFps+' FPS захват · ':'')+codec;
+  $('stats').textContent=paused?'На паузе':frames+' FPS в браузере · '+received+' кадр/с по сети, '+(receivedBytes*8/1000000).toFixed(1)+' Мбит/с · '+(targetFps?inputFps+'/'+targetFps+' FPS захват · ':'')+codec+(bitrateLimit?' · отправка '+sourceMbps.toFixed(1)+' / '+bitrateLimit+' Мбит/с':'');
   if(!paused&&firstH264&&Date.now()-firstH264>3500&&Date.now()-lastH264<1500&&(!lastFrame||Date.now()-lastFrame>3500))fallback();
   if(!paused&&(!lastFrame||Date.now()-lastFrame>4000))status('Ожидание кадров — проверьте окно игры и соединение игрока.');
-  frames=received=0;
+  frames=received=receivedBytes=0;
 },1000);

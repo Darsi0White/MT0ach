@@ -6,9 +6,9 @@ import { randomBytes } from 'node:crypto';
 const app = express();
 app.disable('x-powered-by');
 app.use(express.static('public', { maxAge: 0 }));
-app.get('/health', (_q, r) => r.json({ok:true, version:2,stream:3}));
+app.get('/health', (_q, r) => r.json({ok:true, version:2,stream:4}));
 const server = createServer(app);
-const wss = new WebSocketServer({server, maxPayload: 600 * 1024, perMessageDeflate:false});
+const wss = new WebSocketServer({server, maxPayload: 1300 * 1024, perMessageDeflate:false});
 const rooms = new Map();
 const send = (w,m) => {if(w?.readyState===WebSocket.OPEN) w.send(JSON.stringify(m));};
 const validPoint = p => p && Number.isFinite(p.x) && Number.isFinite(p.y) && p.x>=0 && p.x<=1 && p.y>=0 && p.y<=1;
@@ -33,12 +33,12 @@ wss.on('connection',w=>{
     if(now-rateAt>=1000){rateAt=now;rate=0;}
     if(++rate>240){w.close(1008,'Rate limit');return;}
     if(binary){
-      if(role!=='player'||!room||!room.coach||room.paused||buf.length<4||buf.length>550*1024)return;
+      if(role!=='player'||!room||!room.coach||room.paused||buf.length<4||buf.length>1200*1024)return;
       const h264=buf[0]===72&&buf.length>6&&(buf[1]===0||buf[1]===1);
       const jpeg=buf[0]===255&&buf[1]===216;
       if(!jpeg&&(!h264||!room.h264))return;
       const coach=room.coach;
-      if(coach.readyState===WebSocket.OPEN && coach.bufferedAmount<384*1024)coach.send(buf,{binary:true});
+      if(coach.readyState===WebSocket.OPEN && coach.bufferedAmount<512*1024)coach.send(buf,{binary:true});
       else if(h264&&now-(room.lastKeyRequest||0)>500){room.lastKeyRequest=now;send(room.player,{type:'request-keyframe'});}
       return;
     }
@@ -67,7 +67,7 @@ wss.on('connection',w=>{
       if(now-(room.lastKeyRequest||0)>300){room.lastKeyRequest=now;send(room.player,{type:'request-keyframe'});}return;
     }
     if(role==='player' && m.type==='capture-stats'){
-      send(room.coach,{type:'capture-stats',fps:Math.max(0,Math.min(120,Number(m.fps)||0)),target:Math.max(0,Math.min(60,Number(m.target)||0)),codec:m.codec==='H.264'?'H.264':'JPEG'});return;
+      send(room.coach,{type:'capture-stats',fps:Math.max(0,Math.min(120,Number(m.fps)||0)),target:Math.max(0,Math.min(60,Number(m.target)||0)),codec:m.codec==='H.264'?'H.264':'JPEG',mbps:Math.max(0,Math.min(100,Number(m.mbps)||0)),limit:Math.max(0,Math.min(20,Number(m.limit)||0))});return;
     }
     if(role==='player' && m.type==='capture-state'){
       room.paused=Boolean(m.paused);send(room.coach,{type:'capture-state',paused:room.paused});return;

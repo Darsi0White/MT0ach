@@ -1,4 +1,4 @@
-name: Windows Player v2.1
+name: Windows Player v2.2
 on:
   push:
     paths:
@@ -27,17 +27,17 @@ jobs:
           if ($test.ExitCode -ne 0) { exit $test.ExitCode }
       - uses: actions/upload-artifact@v4
         with:
-          name: MT0ach-Player-v2.1
+          name: MT0ach-Player-v2.2
           path: dist/MT0ach-Player.exe
       - name: Publish player download
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view mt0ach-player-v2.1
+          gh release view mt0ach-player-v2.2
           if ($LASTEXITCODE -ne 0) {
-            gh release create mt0ach-player-v2.1 --target "${{ github.sha }}" --title "MT0ach Player 2.1" --notes "60 FPS modes, efficient H.264 stream and automatic JPEG fallback."
+            gh release create mt0ach-player-v2.2 --target "${{ github.sha }}" --title "MT0ach Player 2.2" --notes "Higher-quality 60 FPS video, configurable 4–16 Mbps bitrate cap and automatic JPEG fallback."
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          gh release upload mt0ach-player-v2.1 dist/MT0ach-Player.exe --clobber
+          gh release upload mt0ach-player-v2.2 dist/MT0ach-Player.exe --clobber
           exit $LASTEXITCODE

@@ -94,9 +94,9 @@ def windows():
     return result
 
 root=tk.Tk()
-root.title("MT0ach Player 2.1")
-root.geometry("600x430")
-root.minsize(510,410)
+root.title("MT0ach Player 2.2")
+root.geometry("620x500")
+root.minsize(540,485)
 root.configure(bg="#111b25")
 style=ttk.Style(root)
 style.theme_use("clam")
@@ -119,13 +119,17 @@ def refresh():
     else: window_choice.set("")
 ttk.Button(frame,text="Обновить список окон",command=refresh).pack(anchor="w",pady=6)
 profiles=[
-    ("Плавно · до 60 FPS / 540p",960,540,60,2200000),
-    ("Чётко · до 30 FPS / 720p",1280,720,30,2600000),
-    ("Максимум · до 60 FPS / 720p",1280,720,60,3800000),
+    ("Плавно · до 60 FPS / 540p",960,540,60),
+    ("Чётко · до 30 FPS / 720p",1280,720,30),
+    ("Рекомендуется · до 60 FPS / 720p",1280,720,60),
 ]
 ttk.Label(frame,text="Качество трансляции").pack(anchor="w",pady=(2,0))
 profile_choice=ttk.Combobox(frame,state="readonly",values=[p[0] for p in profiles])
-profile_choice.current(0);profile_choice.pack(fill="x",pady=4)
+profile_choice.current(2);profile_choice.pack(fill="x",pady=4)
+bitrate_values=[4,6,8,10,12,16]
+ttk.Label(frame,text="Максимальный битрейт (Мбит/с)").pack(anchor="w",pady=(2,0))
+bitrate_choice=ttk.Combobox(frame,state="readonly",values=[str(v) for v in bitrate_values])
+bitrate_choice.current(3);bitrate_choice.pack(fill="x",pady=4)
 status_var=tk.StringVar(value="Ожидание запуска")
 code_var=tk.StringVar(value="—")
 ttk.Label(frame,text="Код для тренера").pack(anchor="w",pady=(8,0))
@@ -242,7 +246,7 @@ async def relay(hwnd,stop,inbox,profile):
                     inbox.put((stop,m))
             async def sender():
                 nonlocal paused,h264,need_key
-                count=0;stats_time=time.monotonic();quality=50
+                count=0;sent_bytes=0;stats_time=time.monotonic();quality=82
                 while not stop.is_set():
                     started=time.monotonic()
                     if not u.IsWindow(hwnd):raise RuntimeError("Выбранное окно закрыто.")
@@ -256,7 +260,7 @@ async def relay(hwnd,stop,inbox,profile):
                     # Skip capture when the socket has a queue. Never accumulate old frames.
                     if rect and ws.transport.get_write_buffer_size()<96*1024:
                         try:
-                            image=capturer.grab(rect,max_w if h264 else min(max_w,960),max_h if h264 else min(max_h,540))
+                            image=capturer.grab(rect,max_w,max_h)
                         except Exception:
                             await asyncio.sleep(.2);continue
                         if h264:
@@ -268,21 +272,22 @@ async def relay(hwnd,stop,inbox,profile):
                         else:
                             data=jpeg(image,quality)
                         if data and not stop.is_set() and connected_to_coach and bounds(hwnd,active=True)==rect:
-                            if len(data)<=550*1024:
+                            if len(data)<=1200*1024:
                                 before=time.monotonic()
-                                await ws.send(data);count+=1
+                                await ws.send(data);count+=1;sent_bytes+=len(data)
                                 if not h264:
                                     elapsed=time.monotonic()-before
-                                    if elapsed>.06:quality=max(32,quality-3)
-                                    elif elapsed<.01 and quality<50:quality+=1
+                                    budget=bitrate/(8*fps)
+                                    if elapsed>.06 or len(data)>budget*1.12:quality=max(45,quality-2)
+                                    elif elapsed<.01 and len(data)<budget*.82:quality=min(90,quality+1)
                             else:need_key=True
                         elif data and h264:
                             need_key=True
                     now=time.monotonic()
                     if now-stats_time>=1:
                         if connected_to_coach:
-                            await ws.send(json.dumps({"type":"capture-stats","fps":round(count/(now-stats_time)),"codec":"H.264" if h264 else "JPEG","target":fps}))
-                        count=0;stats_time=now
+                            await ws.send(json.dumps({"type":"capture-stats","fps":round(count/(now-stats_time)),"codec":"H.264" if h264 else "JPEG","target":fps,"mbps":round(sent_bytes*8/(now-stats_time)/1000000,2),"limit":bitrate/1000000}))
+                        count=0;sent_bytes=0;stats_time=now
                     await asyncio.sleep(max(.001,(1/fps if rect else .12)-(time.monotonic()-started)))
             tasks=[asyncio.create_task(receiver()),asyncio.create_task(sender())]
             done,pending=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
@@ -306,7 +311,7 @@ def stop_capture():
     reset_drawing();hide_overlay()
     code_var.set("—")
     status_var.set("Трансляция остановлена")
-    start_button.configure(state="normal");stop_button.configure(state="disabled");profile_choice.configure(state="readonly")
+    start_button.configure(state="normal");stop_button.configure(state="disabled");profile_choice.configure(state="readonly");bitrate_choice.configure(state="readonly")
 
 def start_capture():
     global active_event,target,coach
@@ -319,8 +324,8 @@ def start_capture():
     active_event=threading.Event()
     coach=False;reset_drawing()
     status_var.set("Соединение с сервером…")
-    start_button.configure(state="disabled");stop_button.configure(state="normal");profile_choice.configure(state="disabled")
-    profile=profiles[max(0,profile_choice.current())]
+    start_button.configure(state="disabled");stop_button.configure(state="normal");profile_choice.configure(state="disabled");bitrate_choice.configure(state="disabled")
+    profile=(*profiles[max(0,profile_choice.current())],bitrate_values[max(0,bitrate_choice.current())]*1000000)
     threading.Thread(target=lambda h=target,s=active_event,p=profile:asyncio.run(relay(h,s,messages,p)),daemon=True).start()
 
 start_button=ttk.Button(actions,text="Запустить трансляцию",command=start_capture)

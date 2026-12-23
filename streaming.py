@@ -83,9 +83,9 @@ class Encoder:
             c=av.CodecContext.create("libx264","w")
             c.width,c.height=image.size;c.pix_fmt="yuv420p"
             c.time_base=Fraction(1,self.fps);c.framerate=Fraction(self.fps,1)
-            c.bit_rate=self.bitrate;c.gop_size=self.fps;c.max_b_frames=0;c.thread_count=2
-            c.options={"preset":"ultrafast","tune":"zerolatency","profile":"baseline","level":"3.2",
-                       "x264-params":f"repeat-headers=1:annexb=1:keyint={self.fps}:min-keyint={self.fps}:scenecut=0:vbv-maxrate={self.bitrate//1000}:vbv-bufsize={max(100,self.bitrate//4000)}"}
+            c.gop_size=self.fps;c.max_b_frames=0;c.thread_count=4
+            c.options={"preset":"ultrafast","tune":"zerolatency","profile":"baseline","level":"3.2","crf":"18",
+                       "x264-params":f"repeat-headers=1:annexb=1:keyint={self.fps}:min-keyint={self.fps}:scenecut=0:vbv-maxrate={self.bitrate//1000}:vbv-bufsize={max(100,self.bitrate//2000)}:vbv-init=0.5"}
             c.open();self.codec=c;self.pts=0
         frame=av.VideoFrame.from_image(image);frame.pts=self.pts;frame.time_base=self.codec.time_base;self.pts+=1
         packets=self.codec.encode(frame)
@@ -95,12 +95,12 @@ class Encoder:
         seq=self.sequence;self.sequence=(seq+1)&0xffffffff
         return b"H"+bytes([int(key)])+struct.pack(">I",seq)+payload
 
-def jpeg(image,quality=50):
+def jpeg(image,quality=82):
     f=io.BytesIO();image.save(f,format="JPEG",quality=quality,optimize=False,subsampling=2);return f.getvalue()
 
 def smoke_test():
     assert av is not None
-    e=Encoder(60,2200000);d=av.CodecContext.create("h264","r")
+    e=Encoder(60,10000000);d=av.CodecContext.create("h264","r")
     count=0;size=0;keys=0
     from PIL import ImageDraw
     for i in range(120):
